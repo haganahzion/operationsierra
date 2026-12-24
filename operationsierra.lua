@@ -263,7 +263,11 @@ local function silentNote(text)
 	if #silentDebug.lines >= SILENT_DEBUG_MAX_LINES then
 		table.remove(silentDebug.lines, 1)
 	end
-	silentDebug.lines[#silentDebug.lines + 1] = string.format("[%6.2f] %s", now(), text)
+	local ok, line = pcall(string.format, "[%6.2f] %s", now(), tostring(text))
+	if not ok then
+		return
+	end
+	silentDebug.lines[#silentDebug.lines + 1] = line
 end
 
 local function silentFlush()
@@ -427,6 +431,9 @@ local function wallExcludes(target)
 end
 
 local function describeBlocker(instance)
+	if instance == nil then
+		return "?"
+	end
 	local ok, fullName = pcall(function()
 		return instance:GetFullName()
 	end)
@@ -653,16 +660,36 @@ local function shotOrigin()
 	return nil
 end
 
-local function characterCandidate(info, camPos, camLook, center, radius, rayFrom)
+-- While scoped the game fires FEC_Disparo straight from the camera position.
+local function aimingDownSights()
+	local character = player.Character
+	return character ~= nil and character:GetAttribute("ApuntaMira") == true
+end
+
+-- The FOV is a cone around the camera axis, so it is checked by angle instead
+-- of screen pixels: it stays exact while scoped or zoomed (the camera FOV
+-- changes) and an enemy counts when any edge of their hitbox touches the circle.
+local function characterCandidate(info, camPos, camLook, center, rayFrom, halfFov)
 	local options = {}
 	for _, name in ipairs(targetPartNames()) do
 		local part = info.character:FindFirstChild(name)
 		if part and part:IsA("BasePart") then
 			local screen = project(part.Position)
-			if screen then
-				local offset = (Vector2.new(screen.X, screen.Y) - center).Magnitude
-				if offset <= radius then
-					options[#options + 1] = { part = part, screen = screen, offset = offset }
+			local delta = part.Position - camPos
+			local distance = delta.Magnitude
+			if screen and distance >= 0.001 then
+				local angle = angleFromCrosshair(camLook, camPos, part.Position)
+				local size = math.max(part.Size.X, part.Size.Y, part.Size.Z) * 0.5
+				local hitboxAngle = math.deg(math.atan2(size, distance))
+				if angle <= halfFov + hitboxAngle then
+					local offset = (Vector2.new(screen.X, screen.Y) - center).Magnitude
+					options[#options + 1] = {
+						part = part,
+						screen = screen,
+						offset = offset,
+						angle = angle,
+						distance = distance,
+					}
 				end
 			end
 		end
@@ -677,8 +704,8 @@ local function characterCandidate(info, camPos, camLook, center, radius, rayFrom
 			part = option.part,
 			screen = option.screen,
 			offset = option.offset,
-			angle = angleFromCrosshair(camLook, camPos, option.part.Position),
-			distance = (option.part.Position - camPos).Magnitude,
+			angle = option.angle,
+			distance = option.distance,
 			via = "muzzle",
 		}
 		if not Settings.wallCheck then
@@ -713,8 +740,13 @@ local function targetCandidates()
 	local camLook = camera.CFrame.LookVector
 	local center = Vector2.new(camera.ViewportSize.X * 0.5, camera.ViewportSize.Y * 0.5)
 	local radius = fovRadius(Settings.fov)
+	local halfFov = clamp(Settings.fov, 1, 179) * 0.5
+	local ads = aimingDownSights()
 	local weaponRange = equippedRange()
-	local rayFrom = shotOrigin() or camPos
+	local rayFrom = camPos
+	if not ads then
+		rayFrom = shotOrigin() or camPos
+	end
 	local candidates = {}
 	local enemies, missedFov, missedWall = 0, 0, 0
 	local blockers = {}
@@ -723,7 +755,7 @@ local function targetCandidates()
 		if not (Settings.teamCheck and not info.enemy) then
 			enemies = enemies + 1
 			if info.character.Parent and info.humanoid.Parent and info.humanoid.Health > 0 then
-				local candidate, reason, blocker = characterCandidate(info, camPos, camLook, center, radius, rayFrom)
+				local candidate, reason, blocker = characterCandidate(info, camPos, camLook, center, rayFrom, halfFov)
 				if not candidate then
 					if reason == "wall" then
 						missedWall += 1
@@ -756,10 +788,29 @@ local function targetCandidates()
 			local info = Targets.list[index]
 			sample[#sample + 1] = string.format("%s:%s", tostring(info.team), tostring(info.enemy))
 		end
+		local nearInfo = nil
+		for _, info in ipairs(Targets.list) do
+			if not (Settings.teamCheck and not info.enemy) and info.character.Parent and info.humanoid.Parent and info.humanoid.Health > 0 then
+				for _, name in ipairs(targetPartNames()) do
+					local part = info.character:FindFirstChild(name)
+					if part and part:IsA("BasePart") then
+						local angle = angleFromCrosshair(camLook, camPos, part.Position)
+						if not nearInfo or angle < nearInfo.angle then
+							nearInfo = { name = tostring(info.name), angle = angle, distance = (part.Position - camPos).Magnitude }
+						end
+					end
+				end
+			end
+		end
+		local nearText = "none"
+		if nearInfo then
+			nearText = string.format("%s ang=%.1f dist=%.0f", nearInfo.name, nearInfo.angle, nearInfo.distance)
+		end
 		silentNote(string.format(
-			"pick none: list=%d enemies=%d missedFov=%d missedWall=%d fov=%.0f wall=%s range=%s blocked=%s mine=%s teams=%s",
-			#Targets.list, enemies, missedFov, missedWall, Settings.fov, tostring(Settings.wallCheck),
-			tostring(weaponRange), table.concat(blockers, ","), tostring(localTeamName()), table.concat(sample, ",")
+			"pick none: list=%d enemies=%d missedFov=%d missedWall=%d fov=%.0f camFov=%.0f radius=%.0f ads=%s wall=%s range=%s nearest=%s blocked=%s mine=%s teams=%s",
+			#Targets.list, enemies, missedFov, missedWall, Settings.fov, camera.FieldOfView or 70, radius, tostring(ads),
+			tostring(Settings.wallCheck), tostring(weaponRange), nearText,
+			table.concat(blockers, ","), tostring(localTeamName()), table.concat(sample, ",")
 		))
 	end
 
@@ -806,8 +857,9 @@ local function refreshAim(force)
 		Aim.via = chosen.via
 		if changed then
 			silentNote(string.format(
-				"pick target=%s part=%s dist=%.0f angle=%.1f via=%s",
-				chosen.info.name, chosen.part.Name, chosen.distance, chosen.angle, chosen.via
+				"pick target=%s part=%s dist=%.0f angle=%.1f via=%s ads=%s",
+				tostring(chosen.info.name), tostring(chosen.part.Name), tonumber(chosen.distance) or 0,
+				tonumber(chosen.angle) or 0, tostring(chosen.via), tostring(aimingDownSights())
 			))
 		end
 	else
@@ -841,7 +893,7 @@ local function cycleTarget()
 	Aim.manualCharacter = if nextIndex == 1 then nil else chosen.info.character
 	lockTarget(chosen.info, chosen.part, chosen.screen)
 	Aim.via = chosen.via
-	silentNote(string.format("cycle -> %s (%d/%d)", chosen.info.name, nextIndex, #candidates))
+	silentNote(string.format("cycle -> %s (%d/%d)", tostring(chosen.info.name), nextIndex, #candidates))
 end
 
 function Aim.active()
