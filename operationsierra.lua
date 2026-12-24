@@ -1265,7 +1265,79 @@ function Esp.clear()
 	Esp.ok = false
 end
 
+-- Fullbright
+
+local FULLBRIGHT_VALUES = {
+	Ambient = Color3.fromRGB(180, 180, 180),
+	OutdoorAmbient = Color3.fromRGB(180, 180, 180),
+	Brightness = 2,
+	ClockTime = 14,
+	FogEnd = 100000,
+	EnvironmentDiffuseScale = 1,
+	EnvironmentSpecularScale = 1,
+	ExposureCompensation = 0.2,
+}
+local Fullbright = { saved = nil, applied = false }
+
+-- The game's day/night cycle (CicloCiudad) rewrites Lighting every Heartbeat,
+-- so this runs every frame while fullbright is on.
+local function pushFullbright()
+	if not Fullbright.applied then
+		return
+	end
+	for key, value in pairs(FULLBRIGHT_VALUES) do
+		pcall(function()
+			Lighting[key] = value
+		end)
+	end
+end
+
+local function applyFullbright()
+	if Fullbright.applied then
+		pushFullbright()
+		return
+	end
+	local saved = {}
+	for key in pairs(FULLBRIGHT_VALUES) do
+		local ok, value = pcall(function()
+			return Lighting[key]
+		end)
+		if ok then
+			saved[key] = value
+		end
+	end
+	Fullbright.saved = saved
+	Fullbright.applied = true
+	pushFullbright()
+end
+
+local function restoreFullbright()
+	if not Fullbright.applied then
+		return
+	end
+	Fullbright.applied = false
+	local saved = Fullbright.saved
+	Fullbright.saved = nil
+	if not saved then
+		return
+	end
+	for key, value in pairs(saved) do
+		pcall(function()
+			Lighting[key] = value
+		end)
+	end
+end
+
+local function updateFullbright()
+	if Settings.fullbright then
+		applyFullbright()
+	else
+		restoreFullbright()
+	end
+end
+
 local function tickDrawings()
+	pushFullbright()
 	local camera = Workspace.CurrentCamera
 	if not camera then
 		return
@@ -1295,64 +1367,6 @@ local function clearDrawings()
 		Drawings.circle:Remove()
 	end)
 	Drawings.ok = false
-end
-
--- Fullbright
-
-local FULLBRIGHT_VALUES = {
-	Ambient = Color3.fromRGB(180, 180, 180),
-	OutdoorAmbient = Color3.fromRGB(180, 180, 180),
-	Brightness = 2,
-	ClockTime = 14,
-	FogEnd = 100000,
-}
-local Fullbright = { saved = nil, applied = false }
-
-local function applyFullbright()
-	if Fullbright.applied then
-		return
-	end
-	local saved = {}
-	for key in pairs(FULLBRIGHT_VALUES) do
-		local ok, value = pcall(function()
-			return Lighting[key]
-		end)
-		if ok then
-			saved[key] = value
-		end
-	end
-	Fullbright.saved = saved
-	Fullbright.applied = true
-	for key, value in pairs(FULLBRIGHT_VALUES) do
-		pcall(function()
-			Lighting[key] = value
-		end)
-	end
-end
-
-local function restoreFullbright()
-	if not Fullbright.applied then
-		return
-	end
-	Fullbright.applied = false
-	local saved = Fullbright.saved
-	Fullbright.saved = nil
-	if not saved then
-		return
-	end
-	for key, value in pairs(saved) do
-		pcall(function()
-			Lighting[key] = value
-		end)
-	end
-end
-
-local function updateFullbright()
-	if Settings.fullbright then
-		applyFullbright()
-	else
-		restoreFullbright()
-	end
 end
 
 -- UI
@@ -2084,6 +2098,7 @@ local function boot()
 	track(UserInputService.InputBegan:Connect(onInputBegan))
 	track(UserInputService.InputEnded:Connect(onInputEnded))
 	track(RunService.Heartbeat:Connect(function()
+		pushFullbright()
 		syncUiSettings()
 		updateAim()
 		silentFlush()
