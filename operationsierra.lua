@@ -227,9 +227,34 @@ end
 -- Debug file
 
 local SILENT_DEBUG_FILE = "OperationSierra/silent_debug.txt"
-local SILENT_DEBUG_MAX_LINES = 200
+local SILENT_DEBUG_MAX_LINES = 500
 local SILENT_DEBUG_FLUSH = 0.25
-local silentDebug = { lines = {}, history = {}, lastFlush = 0, lastPickNote = 0 }
+local silentDebug = { lines = {}, history = {}, lastFlush = 0, lastPickNote = 0, lastGolpeNote = 0 }
+
+local function describeArg(value)
+	local kind = typeof(value)
+	if kind == "Vector3" then
+		return string.format("V3(%.2f, %.2f, %.2f)", value.X, value.Y, value.Z)
+	elseif kind == "Instance" then
+		return value.Name
+	elseif kind == "string" then
+		return string.format("%q", value)
+	elseif kind == "number" then
+		return string.format("%.2f", value)
+	end
+	return tostring(value)
+end
+
+local function describeArgs(packed)
+	local parts = {}
+	for index = 1, math.min(packed.n, 8) do
+		parts[index] = describeArg(packed[index])
+	end
+	if packed.n > 8 then
+		parts[9] = "..."
+	end
+	return table.concat(parts, ", ")
+end
 
 local function silentNote(text)
 	if not (Settings.silentAim and Settings.debug) then
@@ -373,9 +398,7 @@ local function refreshTargets()
 	Targets.list = list
 end
 
-local function isVisible(target, part, fromPosition)
-	local params = RaycastParams.new()
-	params.FilterType = Enum.RaycastFilterType.Exclude
+local function wallExcludes(target)
 	local filter = {}
 	if player.Character then
 		filter[#filter + 1] = player.Character
@@ -384,31 +407,60 @@ local function isVisible(target, part, fromPosition)
 	if camera then
 		filter[#filter + 1] = camera
 	end
-	filter[#filter + 1] = target.character
+	-- The game's own aim ray (Disparar/PuntoMira) excludes the effects folder too.
+	local effects = Workspace:FindFirstChild("FEC_Efectos")
+	if effects then
+		filter[#filter + 1] = effects
+	end
 	for _, other in ipairs(Targets.list) do
 		if other.character ~= target.character and other.character.Parent then
 			filter[#filter + 1] = other.character
 		end
 	end
+	for _, plr in ipairs(Players:GetPlayers()) do
+		local character = plr.Character
+		if character and character ~= target.character then
+			filter[#filter + 1] = character
+		end
+	end
+	return filter
+end
+
+local function describeBlocker(instance)
+	local ok, fullName = pcall(function()
+		return instance:GetFullName()
+	end)
+	return ok and fullName or tostring(instance.Name)
+end
+
+-- Returns visible, blocker. Mirrors the game's bullet ray: FEC_Bala collision
+-- group, own body/camera/effects ignored, transparent and non-solid parts skipped.
+local function isVisible(target, part, fromPosition)
+	local filter = wallExcludes(target)
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
 	params.FilterDescendantsInstances = filter
+	pcall(function()
+		params.CollisionGroup = "FEC_Bala"
+	end)
 	local direction = part.Position - fromPosition
 	for _ = 1, 8 do
 		local result = Workspace:Raycast(fromPosition, direction, params)
 		if not result then
-			return true
+			return true, nil
 		end
 		local instance = result.Instance
 		if instance:IsDescendantOf(target.character) then
-			return true
+			return true, nil
 		end
 		if instance.Transparency >= 0.9 or not instance.CanCollide then
 			filter[#filter + 1] = instance
 			params.FilterDescendantsInstances = filter
 		else
-			return false
+			return false, instance
 		end
 	end
-	return true
+	return true, nil
 end
 
 -- Weapon range
@@ -456,6 +508,7 @@ local Aim = {
 	manualCharacter = nil,
 	candidates = {},
 	nextPick = 0,
+	via = "muzzle",
 }
 
 local function viewportSize()
@@ -537,6 +590,7 @@ local function clearTarget()
 	Aim.target = nil
 	Aim.part = nil
 	Aim.screen = nil
+	Aim.via = "muzzle"
 	setHighlight(nil)
 end
 
@@ -616,29 +670,38 @@ local function characterCandidate(info, camPos, camLook, center, radius, rayFrom
 	table.sort(options, function(a, b)
 		return a.offset < b.offset
 	end)
+	local blocker
 	for _, option in ipairs(options) do
-		local visible = true
-		if Settings.wallCheck then
-			local ok, result = pcall(isVisible, info, option.part, rayFrom)
-			if ok then
-				visible = result
-			end
+		local candidate = {
+			info = info,
+			part = option.part,
+			screen = option.screen,
+			offset = option.offset,
+			angle = angleFromCrosshair(camLook, camPos, option.part.Position),
+			distance = (option.part.Position - camPos).Magnitude,
+			via = "muzzle",
+		}
+		if not Settings.wallCheck then
+			return candidate, "ok"
 		end
-		if visible then
-			return {
-				info = info,
-				part = option.part,
-				screen = option.screen,
-				offset = option.offset,
-				angle = angleFromCrosshair(camLook, camPos, option.part.Position),
-				distance = (option.part.Position - camPos).Magnitude,
-			}, "ok"
+		local ok, visible, hit = pcall(isVisible, info, option.part, rayFrom)
+		if not ok or visible then
+			return candidate, "ok"
 		end
+		-- The muzzle sits off to the side of the eye, so cover can block the
+		-- bullet line while the enemy is plainly visible. The bullet still
+		-- starts at the muzzle, but the shot should not be ignored for that.
+		local okEye, eyeVisible, eyeHit = pcall(isVisible, info, option.part, camPos)
+		if okEye and eyeVisible then
+			candidate.via = "camera (muzzle blocked by " .. describeBlocker(hit) .. ")"
+			return candidate, "ok"
+		end
+		blocker = hit or eyeHit
 	end
 	if #options == 0 then
 		return nil, "fov"
 	end
-	return nil, "wall"
+	return nil, "wall", blocker and describeBlocker(blocker) or "?"
 end
 
 local function targetCandidates()
@@ -654,15 +717,19 @@ local function targetCandidates()
 	local rayFrom = shotOrigin() or camPos
 	local candidates = {}
 	local enemies, missedFov, missedWall = 0, 0, 0
+	local blockers = {}
 
 	for _, info in ipairs(Targets.list) do
 		if not (Settings.teamCheck and not info.enemy) then
 			enemies = enemies + 1
 			if info.character.Parent and info.humanoid.Parent and info.humanoid.Health > 0 then
-				local candidate, reason = characterCandidate(info, camPos, camLook, center, radius, rayFrom)
+				local candidate, reason, blocker = characterCandidate(info, camPos, camLook, center, radius, rayFrom)
 				if not candidate then
 					if reason == "wall" then
 						missedWall += 1
+						if #blockers < 3 then
+							blockers[#blockers + 1] = info.name .. "<" .. tostring(blocker) .. ">"
+						end
 					else
 						missedFov += 1
 					end
@@ -690,9 +757,9 @@ local function targetCandidates()
 			sample[#sample + 1] = string.format("%s:%s", tostring(info.team), tostring(info.enemy))
 		end
 		silentNote(string.format(
-			"pick none: list=%d enemies=%d missedFov=%d missedWall=%d fov=%.0f wall=%s range=%s mine=%s teams=%s",
+			"pick none: list=%d enemies=%d missedFov=%d missedWall=%d fov=%.0f wall=%s range=%s blocked=%s mine=%s teams=%s",
 			#Targets.list, enemies, missedFov, missedWall, Settings.fov, tostring(Settings.wallCheck),
-			tostring(weaponRange), tostring(localTeamName()), table.concat(sample, ",")
+			tostring(weaponRange), table.concat(blockers, ","), tostring(localTeamName()), table.concat(sample, ",")
 		))
 	end
 
@@ -736,10 +803,11 @@ local function refreshAim(force)
 	if chosen then
 		local changed = Aim.target ~= chosen.info or Aim.part ~= chosen.part
 		lockTarget(chosen.info, chosen.part, chosen.screen)
+		Aim.via = chosen.via
 		if changed then
 			silentNote(string.format(
-				"pick target=%s part=%s dist=%.0f angle=%.1f",
-				chosen.info.name, chosen.part.Name, chosen.distance, chosen.angle
+				"pick target=%s part=%s dist=%.0f angle=%.1f via=%s",
+				chosen.info.name, chosen.part.Name, chosen.distance, chosen.angle, chosen.via
 			))
 		end
 	else
@@ -772,6 +840,7 @@ local function cycleTarget()
 	-- Wrapping back to the nearest enemy returns to automatic picking.
 	Aim.manualCharacter = if nextIndex == 1 then nil else chosen.info.character
 	lockTarget(chosen.info, chosen.part, chosen.screen)
+	Aim.via = chosen.via
 	silentNote(string.format("cycle -> %s (%d/%d)", chosen.info.name, nextIndex, #candidates))
 end
 
@@ -858,24 +927,39 @@ local function handleCall(remote, method, ...)
 	local targetHumanoid = Aim.target.humanoid
 	local hpBefore = targetHumanoid.Health
 	silentNote(string.format(
-		"shot target=%s part=%s hp=%.0f dist=%.0f origin=(%.1f, %.1f, %.1f) old=(%.3f, %.3f, %.3f) new=(%.3f, %.3f, %.3f)",
-		targetName, Aim.part.Name, hpBefore, offset.Magnitude,
+		"shot target=%s part=%s hp=%.0f dist=%.0f via=%s origin=(%.1f, %.1f, %.1f) old=(%.3f, %.3f, %.3f) new=(%.3f, %.3f, %.3f)",
+		targetName, Aim.part.Name, hpBefore, offset.Magnitude, tostring(Aim.via),
 		origin.X, origin.Y, origin.Z,
 		oldDirection.X, oldDirection.Y, oldDirection.Z,
 		newDirection.X, newDirection.Y, newDirection.Z
 	))
-	task.delay(0.8, function()
-		if not Settings.debug or not Settings.silentAim then
-			return
-		end
-		local hpAfter = nil
+	local hitState = { hit = false }
+	local function currentHealth()
+		local hp = nil
 		pcall(function()
 			if targetHumanoid and targetHumanoid.Parent then
-				hpAfter = targetHumanoid.Health
+				hp = targetHumanoid.Health
 			end
 		end)
-		if hpAfter ~= nil then
-			silentNote(string.format("hit check %s hp %.0f -> %.0f", targetName, hpBefore, hpAfter))
+		return hp
+	end
+	task.delay(0.4, function()
+		if hitState.hit or not Settings.debug or not Settings.silentAim then
+			return
+		end
+		local hp = currentHealth()
+		if hp ~= nil and hp ~= hpBefore then
+			hitState.hit = true
+			silentNote(string.format("hit check %s HIT hp %.0f -> %.0f", targetName, hpBefore, hp))
+		end
+	end)
+	task.delay(1.4, function()
+		if hitState.hit or not Settings.debug or not Settings.silentAim then
+			return
+		end
+		local hp = currentHealth()
+		if hp ~= nil then
+			silentNote(string.format("hit check %s hp %.0f -> %.0f NO DAMAGE", targetName, hpBefore, hp))
 		end
 	end)
 	return args, true
@@ -2095,6 +2179,17 @@ local function boot()
 		end)
 	end
 	installHook()
+	local golpeFx = ReplicatedStorage:FindFirstChild("FEC_GolpeFX")
+	if golpeFx and golpeFx:IsA("RemoteEvent") then
+		track(golpeFx.OnClientEvent:Connect(function(...)
+			local current = now()
+			if current - silentDebug.lastGolpeNote < 0.2 then
+				return
+			end
+			silentDebug.lastGolpeNote = current
+			silentNote("golpe fx: " .. describeArgs(table.pack(...)))
+		end))
+	end
 	track(UserInputService.InputBegan:Connect(onInputBegan))
 	track(UserInputService.InputEnded:Connect(onInputEnded))
 	track(RunService.Heartbeat:Connect(function()
