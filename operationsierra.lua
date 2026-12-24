@@ -1413,19 +1413,77 @@ local FULLBRIGHT_VALUES = {
 	EnvironmentSpecularScale = 1,
 	ExposureCompensation = 0.2,
 }
-local Fullbright = { saved = nil, applied = false }
+-- The day/night cycle tints these too, pinned to their daytime (ClockTime 14) values.
+local FULLBRIGHT_EFFECTS = {
+	ColorCorrection = { Saturation = 0.06, Brightness = 0, Contrast = 0.06 },
+	Atmosphere = { Density = 0.17, Haze = 0.25, Color = Color3.fromRGB(207, 217, 225) },
+}
+local Fullbright = { saved = nil, applied = false, writing = false, lastDriftNote = 0 }
+local fullbrightConnections = {}
+
+local function fullbrightEffects()
+	local list = {}
+	for name in pairs(FULLBRIGHT_EFFECTS) do
+		local instance = Lighting:FindFirstChild(name)
+		if instance then
+			list[#list + 1] = { name = name, instance = instance }
+		end
+	end
+	return list
+end
 
 -- The game's day/night cycle (CicloCiudad) rewrites Lighting every Heartbeat,
 -- so this runs every frame while fullbright is on.
 local function pushFullbright()
-	if not Fullbright.applied then
+	if not Fullbright.applied or Fullbright.writing then
 		return
 	end
+	Fullbright.writing = true
 	for key, value in pairs(FULLBRIGHT_VALUES) do
 		pcall(function()
-			Lighting[key] = value
+			if Lighting[key] ~= value then
+				Lighting[key] = value
+			end
 		end)
 	end
+	for _, entry in ipairs(fullbrightEffects()) do
+		for key, value in pairs(FULLBRIGHT_EFFECTS[entry.name]) do
+			pcall(function()
+				if entry.instance[key] ~= value then
+					entry.instance[key] = value
+				end
+			end)
+		end
+	end
+	Fullbright.writing = false
+end
+
+-- Put the values back the instant the game rewrites any of them, not only next frame.
+local function watchFullbright()
+	if #fullbrightConnections > 0 then
+		return
+	end
+	for key in pairs(FULLBRIGHT_VALUES) do
+		local ok, connection = pcall(function()
+			return Lighting:GetPropertyChangedSignal(key):Connect(function()
+				if Fullbright.applied and Lighting[key] ~= FULLBRIGHT_VALUES[key] then
+					pcall(pushFullbright)
+				end
+			end)
+		end)
+		if ok and connection then
+			fullbrightConnections[#fullbrightConnections + 1] = connection
+		end
+	end
+end
+
+local function stopFullbrightWatch()
+	for _, connection in ipairs(fullbrightConnections) do
+		pcall(function()
+			connection:Disconnect()
+		end)
+	end
+	fullbrightConnections = {}
 end
 
 local function applyFullbright()
@@ -1433,17 +1491,30 @@ local function applyFullbright()
 		pushFullbright()
 		return
 	end
-	local saved = {}
+	local saved = { lighting = {}, effects = {} }
 	for key in pairs(FULLBRIGHT_VALUES) do
 		local ok, value = pcall(function()
 			return Lighting[key]
 		end)
 		if ok then
-			saved[key] = value
+			saved.lighting[key] = value
 		end
+	end
+	for _, entry in ipairs(fullbrightEffects()) do
+		local props = {}
+		for key in pairs(FULLBRIGHT_EFFECTS[entry.name]) do
+			local ok, value = pcall(function()
+				return entry.instance[key]
+			end)
+			if ok then
+				props[key] = value
+			end
+		end
+		saved.effects[entry.name] = props
 	end
 	Fullbright.saved = saved
 	Fullbright.applied = true
+	watchFullbright()
 	pushFullbright()
 end
 
@@ -1457,10 +1528,53 @@ local function restoreFullbright()
 	if not saved then
 		return
 	end
-	for key, value in pairs(saved) do
+	for key, value in pairs(saved.lighting or {}) do
 		pcall(function()
 			Lighting[key] = value
 		end)
+	end
+	for name, props in pairs(saved.effects or {}) do
+		local instance = Lighting:FindFirstChild(name)
+		if instance then
+			for key, value in pairs(props) do
+				pcall(function()
+					instance[key] = value
+				end)
+			end
+		end
+	end
+end
+
+-- Debug: shows if Lighting is being reset between our frames.
+local function logFullbrightDrift()
+	if not (Fullbright.applied and Settings.silentAim and Settings.debug) then
+		return
+	end
+	local current = now()
+	if current - Fullbright.lastDriftNote < 0.25 then
+		return
+	end
+	local okClock, clock = pcall(function()
+		return Lighting.ClockTime
+	end)
+	local okAmbient, ambient = pcall(function()
+		return Lighting.Ambient
+	end)
+	local okBrightness, brightness = pcall(function()
+		return Lighting.Brightness
+	end)
+	local ambientR = okAmbient and ambient and ambient.R or nil
+	local clockBad = okClock and type(clock) == "number" and math.abs(clock - FULLBRIGHT_VALUES.ClockTime) > 0.001
+	local ambientBad = type(ambientR) == "number" and math.abs(ambientR - 180 / 255) > 0.02
+	local brightnessBad = okBrightness and type(brightness) == "number" and math.abs(brightness - FULLBRIGHT_VALUES.Brightness) > 0.001
+	if clockBad or ambientBad or brightnessBad then
+		Fullbright.lastDriftNote = current
+		silentNote(string.format(
+			"light drift: clock=%.2f ambientR=%.2f brightness=%.2f",
+			type(clock) == "number" and clock or -1,
+			type(ambientR) == "number" and ambientR or -1,
+			type(brightness) == "number" and brightness or -1
+		))
 	end
 end
 
@@ -1473,6 +1587,7 @@ local function updateFullbright()
 end
 
 local function tickDrawings()
+	logFullbrightDrift()
 	pushFullbright()
 	local camera = Workspace.CurrentCamera
 	if not camera then
@@ -2181,9 +2296,13 @@ unload = function()
 	pcall(function()
 		RunService:UnbindFromRenderStep("OperationSierraRender")
 	end)
+	pcall(function()
+		RunService:UnbindFromRenderStep("OperationSierraFullbright")
+	end)
 	removeHook()
 	pcall(clearTarget)
 	pcall(clearDrawings)
+	pcall(stopFullbrightWatch)
 	pcall(restoreFullbright)
 	if Ui.promoConnection then
 		pcall(function()
@@ -2256,6 +2375,10 @@ local function boot()
 			Ui.nextStatus = now() + 0.25
 			refreshStatus()
 		end
+	end)
+	-- Runs last in the render step, as close to drawing as possible.
+	pcall(function()
+		RunService:BindToRenderStep("OperationSierraFullbright", Enum.RenderPriority.Last.Value, pushFullbright)
 	end)
 	env.OperationSierra = { unload = unload, version = "1.0" }
 	if hooked then
