@@ -1021,36 +1021,46 @@ local oldNamecall = nil
 local hooked = false
 local hookBypass = false
 
+-- Adonis checks debug.info(__namecall) and flags hooks that are plain Lua functions;
+-- a newcclosure reports itself as a C function, the same as the real metamethod.
+local function hideHook(fn)
+	if typeof(newcclosure) == "function" then
+		local ok, wrapped = pcall(newcclosure, fn)
+		if ok and wrapped ~= nil then
+			return wrapped
+		end
+	end
+	return fn
+end
+
 local function installHook()
 	if hooked or typeof(hookmetamethod) ~= "function" then
 		return false
 	end
-	oldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
+	oldNamecall = hookmetamethod(game, "__namecall", hideHook(function(self, ...)
+		local argc = select("#", ...)
 		local method = getnamecallmethod()
-		if hookBypass then
+		if hookBypass or method ~= "FireServer" or self == nil or self ~= findDisparo() then
+			if self == nil and argc == 0 then
+				return oldNamecall()
+			end
 			return oldNamecall(self, ...)
 		end
-		if method == "FireServer" then
-			local ok, args, changed = pcall(handleCall, self, method, ...)
-			local outArgs = args
-			if not (ok and changed and args) then
-				outArgs = table.pack(...)
-			end
-			hookBypass = true
-			local callOk, callResult = pcall(function()
-				return table.pack(self:FireServer(table.unpack(outArgs, 1, outArgs.n)))
-			end)
-			hookBypass = false
-			if callOk then
-				return table.unpack(callResult, 1, callResult.n)
-			end
-			silentNote("dispatch error: " .. tostring(callResult))
-			-- Adonis's anti-cheat calls FireServer on objects that do not have it and
-			-- expects the original error; swallowing it here kicks you as "hooks detected".
-			error(callResult, 0)
+		local ok, args, changed = pcall(handleCall, self, method, ...)
+		if not (ok and changed and args) then
+			return oldNamecall(self, ...)
 		end
-		return oldNamecall(self, ...)
-	end)
+		hookBypass = true
+		local callOk, callResult = pcall(oldNamecall, self, table.unpack(args, 1, args.n))
+		hookBypass = false
+		if callOk then
+			return callResult
+		end
+		silentNote("dispatch error: " .. tostring(callResult))
+		-- Adonis's anti-cheat calls FireServer on objects that do not have it and
+		-- expects the original error; swallowing it here kicks you as "hooks detected".
+		error(callResult, 0)
+	end))
 	hooked = true
 	return true
 end
@@ -1061,9 +1071,7 @@ local function removeHook()
 	end
 	hooked = false
 	pcall(function()
-		hookmetamethod(game, "__namecall", function(self, ...)
-			return oldNamecall(self, ...)
-		end)
+		hookmetamethod(game, "__namecall", oldNamecall)
 	end)
 end
 
